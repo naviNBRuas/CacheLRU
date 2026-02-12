@@ -1,0 +1,35 @@
+[package]
+name = "cache-lru"
+version = "1.2.0"
+edition = "2021"
+authors = ["Academic Contributors", "AI Assistant", "Navin Ruas"]
+description = "Enterprise-grade, sharded, multi-policy cache with TTL and weighted capacity."
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/navinBRuas/CacheLRU"
+homepage = "https://github.com/navinBRuas/CacheLRU"
+keywords = ["cache", "lru", "sharded", "concurrency", "performance"]
+categories = ["caching", "data-structures", "concurrency"]
+
+[lib]
+name = "cache_lru"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cache-lru-cli"
+path = "src/main.rs"
+
+[dependencies]
+parking_lot = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "1.0"
+clap = { version = "4.0", features = ["derive"] } # Added for standalone CLI usage
+
+[dev-dependencies]
+criterion = "0.5"
+rand = "0.8"
+
+[[bench]]
+name = "bench"
+harness = false
