@@ -8,6 +8,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "background-cleanup")]
+use tokio;
+
 /// Represents a single unit of data storage within the cache.
 ///
 /// Encapsulates the value, its metadata (expiration time), and its weight (cost).
@@ -32,7 +35,15 @@ pub struct Shard<K, V> {
     /// The maximum total weight allowed in this shard.
     capacity: usize,
     /// The current total weight of all entries in this shard.
+    ///
+    /// This field is used to track the total weight of entries in the shard for eviction purposes.
     current_weight: usize,
+    /// The interval at which the shard performs cleanup of expired entries.
+    #[allow(dead_code)]
+    cleanup_interval: Option<Duration>,
+    /// The maximum number of expired entries to clean up in a single batch.
+    #[allow(dead_code)]
+    cleanup_batch_size: usize,
 }
 
 /// The main entry point for the Sharded Cache system.
@@ -45,7 +56,7 @@ pub struct Shard<K, V> {
 /// *   `V`: The value type. Must implement `Clone` and `Send`.
 pub struct ShardedCache<K, V> {
     /// The vector of shards.
-    shards: Vec<Mutex<Shard<K, V>>>,
+    shards: Arc<Vec<Mutex<Shard<K, V>>>>,
     /// Bitmask used for modulo arithmetic optimization (requires power-of-two shards).
     shard_mask: usize,
     /// Shared metrics collector.
@@ -72,6 +83,8 @@ where
         capacity: usize,
         num_shards: usize,
         default_ttl: Option<Duration>,
+        cleanup_interval: Option<Duration>,
+        cleanup_batch_size: usize,
     ) -> Self {
         let num_shards = num_shards.next_power_of_two();
         let shard_capacity = capacity.div_ceil(num_shards);
@@ -83,11 +96,13 @@ where
                 policy: Box::new(LruPolicy::new()),
                 capacity: shard_capacity,
                 current_weight: 0,
+                cleanup_interval,
+                cleanup_batch_size,
             }));
         }
 
         Self {
-            shards,
+            shards: Arc::new(shards),
             shard_mask: num_shards - 1,
             metrics: Arc::new(CacheMetrics::new()),
             default_ttl,
@@ -99,7 +114,7 @@ where
     /// # Deprecated
     /// Use `ShardedCache::builder(capacity).shards(num_shards).build()` instead.
     pub fn new(capacity: usize, num_shards: usize) -> Self {
-        Self::create_from_builder(capacity, num_shards, None)
+        Self::create_from_builder(capacity, num_shards, None, None, 100)
     }
 
     /// Computes the shard index for a given key.
@@ -135,7 +150,7 @@ where
     /// *   `ttl` - Optional TTL.
     pub fn put_with_weight(&self, key: K, value: V, weight: usize, ttl: Option<Duration>) {
         let shard_idx = self.hash_key(&key);
-        let mut shard = self.shards[shard_idx].lock();
+        let mut shard = self.shards.as_ref()[shard_idx].lock();
 
         let effective_ttl = ttl.or(self.default_ttl);
         let expires_at = effective_ttl.map(|d| Instant::now() + d);
@@ -207,7 +222,7 @@ where
     /// Explicitly removes a key from the cache.
     pub fn remove(&self, key: &K) -> Option<V> {
         let shard_idx = self.hash_key(key);
-        let mut shard = self.shards[shard_idx].lock();
+        let mut shard = self.shards.as_ref()[shard_idx].lock();
 
         if let Some(entry) = shard.data.remove(key) {
             shard.current_weight -= entry.weight;
@@ -225,11 +240,119 @@ where
 
     /// Clears all entries from all shards.
     pub fn clear(&self) {
-        for shard in &self.shards {
+        for shard in self.shards.as_ref() {
             let mut shard = shard.lock();
             shard.data.clear();
             shard.policy.clear();
             shard.current_weight = 0;
         }
+    }
+
+    /// Starts a background cleanup task to remove expired entries periodically.
+    ///
+    /// Returns a handle that can be used to abort the cleanup task.
+    #[cfg(feature = "background-cleanup")]
+    pub fn start_cleanup_task(&self) -> Option<CleanupHandle> {
+        if self.shards.is_empty() {
+            return None;
+        }
+
+        let cleanup_interval = {
+            let shard = self.shards.as_ref()[0].lock();
+            shard.cleanup_interval
+        };
+
+        let cleanup_batch_size = {
+            let shard = self.shards.as_ref()[0].lock();
+            shard.cleanup_batch_size
+        };
+
+        let interval = cleanup_interval?;
+        let batch_size = cleanup_batch_size;
+
+        let shards = self.shards.clone();
+        let metrics = self.metrics.clone();
+        let handle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(interval);
+            loop {
+                interval.tick().await;
+                for shard_mutex in shards.as_ref() {
+                    let mut shard = shard_mutex.lock();
+                    let removed = shard.cleanup_expired(batch_size);
+                    for _ in 0..removed {
+                        metrics.record_eviction();
+                    }
+                }
+            }
+        });
+
+        Some(CleanupHandle { handle })
+    }
+
+    #[cfg(not(feature = "background-cleanup"))]
+    pub fn start_cleanup_task(&self) -> Option<CleanupHandle> {
+        None
+    }
+}
+
+/// Handle to control the background cleanup task.
+#[cfg(feature = "background-cleanup")]
+pub struct CleanupHandle {
+    handle: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(feature = "background-cleanup")]
+impl CleanupHandle {
+    /// Aborts the background cleanup task.
+    pub fn abort(self) {
+        self.handle.abort();
+    }
+}
+
+#[cfg(feature = "background-cleanup")]
+impl Drop for CleanupHandle {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+#[cfg(not(feature = "background-cleanup"))]
+pub struct CleanupHandle;
+
+#[cfg(not(feature = "background-cleanup"))]
+impl CleanupHandle {
+    /// Aborts the background cleanup task (no-op when feature is disabled).
+    pub fn abort(self) {}
+}
+
+/// Implementation of the Shard struct with cleanup logic.
+impl<K, V> Shard<K, V>
+where
+    K: Eq + std::hash::Hash + Clone,
+{
+    /// Cleans up expired entries up to the specified limit.
+    ///
+    /// Returns the number of entries removed.
+    pub fn cleanup_expired(&mut self, limit: usize) -> usize {
+        let now = Instant::now();
+        let mut removed = 0;
+
+        self.data.retain(|key, entry| {
+            if removed >= limit {
+                return true;
+            }
+
+            if let Some(expires_at) = entry.expires_at {
+                if now > expires_at {
+                    self.current_weight -= entry.weight;
+                    self.policy.on_remove(key);
+                    removed += 1;
+                    return false;
+                }
+            }
+            true
+        });
+
+        removed
     }
 }

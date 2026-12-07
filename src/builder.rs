@@ -5,6 +5,8 @@ use std::time::Duration;
 
 /// A builder for constructing a `ShardedCache` with precise configuration.
 ///
+/// Implements active TTL expiration with background cleanup task.
+///
 /// # Example
 /// ```rust
 /// use cache_lru::CacheBuilder;
@@ -14,12 +16,15 @@ use std::time::Duration;
 /// let cache = CacheBuilder::<String, u32>::new(1024)
 ///     .shards(32)
 ///     .default_ttl(Duration::from_secs(60))
+///     .cleanup_config(Duration::from_secs(60), 100)
 ///     .build();
 /// ```
 pub struct CacheBuilder<K, V> {
     capacity: usize,
     num_shards: usize,
     default_ttl: Option<Duration>,
+    cleanup_interval: Option<Duration>,
+    cleanup_batch_size: usize,
     _marker: PhantomData<(K, V)>,
 }
 
@@ -38,6 +43,8 @@ where
             capacity,
             num_shards: 16, // Default to 16 shards
             default_ttl: None,
+            cleanup_interval: None,
+            cleanup_batch_size: 100,
             _marker: PhantomData,
         }
     }
@@ -59,8 +66,27 @@ where
         self
     }
 
+    /// Configures the background cleanup task for expired entries.
+    ///
+    /// When enabled, a background task will periodically scan shards and remove expired entries.
+    ///
+    /// # Arguments
+    /// *   `interval` - The interval at which the cleanup task runs.
+    /// *   `batch_size` - Maximum number of expired entries to clean up per shard per run.
+    pub fn cleanup_config(mut self, interval: Duration, batch_size: usize) -> Self {
+        self.cleanup_interval = Some(interval);
+        self.cleanup_batch_size = batch_size;
+        self
+    }
+
     /// Builds and returns the `ShardedCache` instance.
     pub fn build(self) -> ShardedCache<K, V> {
-        ShardedCache::create_from_builder(self.capacity, self.num_shards, self.default_ttl)
+        ShardedCache::create_from_builder(
+            self.capacity,
+            self.num_shards,
+            self.default_ttl,
+            self.cleanup_interval,
+            self.cleanup_batch_size,
+        )
     }
 }
